@@ -1,0 +1,67 @@
+name: pillsync
+
+services:
+  postgres:
+    # pgvector >= 0.8.7 is REQUIRED. The backend refuses to start if the installed
+    # extension is older (see app/db/bootstrap.py :: assert_pgvector_version).
+    # Pin to an exact digest of a vetted image in production.
+    image: ${PGVECTOR_IMAGE:-pgvector/pgvector:pg17}
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set in .env}
+      POSTGRES_DB: pillsync
+      PILLSYNC_OWNER_PASSWORD: ${PILLSYNC_OWNER_PASSWORD:?set in .env}
+      PILLSYNC_APP_PASSWORD: ${PILLSYNC_APP_PASSWORD:?set in .env}
+      PILLSYNC_MAINT_PASSWORD: ${PILLSYNC_MAINT_PASSWORD:?set in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/00_roles.sh:/docker-entrypoint-initdb.d/00_roles.sh:ro
+    ports: ["127.0.0.1:5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d pillsync"]
+      interval: 5s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?set in .env}", "--appendonly", "yes"]
+    ports: ["127.0.0.1:6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 5s
+      retries: 20
+
+  migrate:
+    build: ./backend
+    env_file: .env
+    command: ["sh", "-c", "alembic upgrade head && python -m scripts.seed"]
+    volumes: ["./secrets:/run/secrets/pillsync:ro", "hf-cache:/home/app/.cache/huggingface"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  api:
+    build: ./backend
+    env_file: .env
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    volumes: ["./secrets:/run/secrets/pillsync:ro", "hf-cache:/home/app/.cache/huggingface"]
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  worker:
+    build: ./backend
+    env_file: .env
+    command: ["python", "-m", "app.services.adherence_worker"]
+    volumes: ["./secrets:/run/secrets/pillsync:ro"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  frontend:
+    build: ./frontend
+    ports: ["127.0.0.1:5173:80"]
+    depends_on: [api]
+
+volumes:
+  pgdata:
+  hf-cache:
